@@ -12,11 +12,23 @@ import (
 	"time"
 )
 
+// IssueMetadataRule maps a validated triage label to existing GitHub issue metadata.
+type IssueMetadataRule struct {
+	Type   string                    `json:"type"`
+	Fields map[int64]json.RawMessage `json:"fields"`
+}
+
 // Config holds everything needed for one bot run (one event = one run).
 type Config struct {
-	GitHubToken   string
-	GeminiAPIKeys []string
-	GeminiModel   string
+	GitHubToken        string
+	GeminiAPIKeys      []string
+	GeminiModel        string
+	GeminiAgentModel   string
+	GeminiReviewModel  string
+	IssueCodeDiscovery bool
+	IssueMetadata      map[string]IssueMetadataRule
+	BotLogin           string
+	AgentMode          string
 
 	// Retry-with-backoff on Gemini rate-limit/transient errors (429,
 	// RESOURCE_EXHAUSTED, 503, etc.): the same key is retried up to
@@ -366,13 +378,7 @@ type WorkflowDispatchTarget struct {
 
 	// Ref selects which branch's copy of Workflow actually runs:
 	//   - "" or "default" (the default): the repository's default branch.
-	//   - "head": the triggering PR's head branch. Falls back to the
-	//     default branch (logged, not an error) when the trigger comment
-	//     isn't on a PR, or when the PR's head lives in a fork — GitHub's
-	//     dispatches endpoint can only target a ref that exists in THIS
-	//     repository, so a fork's branch name is never actually reachable
-	//     through it; that's a platform guarantee, not something this bot
-	//     enforces itself.
+	//   - "head": the triggering PR's head branch in this repository.
 	//   - any other value: used literally as a fixed branch/tag name.
 	Ref string `json:"ref"`
 
@@ -398,19 +404,29 @@ func Load() (*Config, error) {
 		return nil, errors.New("GITHUB_TOKEN is not set")
 	}
 
-	keysRaw := os.Getenv("GEMINI_API_KEYS")
-	if strings.TrimSpace(keysRaw) == "" {
-		return nil, errors.New("GEMINI_API_KEYS is not set (need at least 1 key, up to 100 separated by commas/newlines)")
-	}
-	c.GeminiAPIKeys = splitKeys(keysRaw)
-	if len(c.GeminiAPIKeys) == 0 {
-		return nil, errors.New("GEMINI_API_KEYS did not contain any valid keys")
-	}
+	c.GeminiAPIKeys = splitKeys(os.Getenv("GEMINI_API_KEYS"))
 	if len(c.GeminiAPIKeys) > 100 {
 		c.GeminiAPIKeys = c.GeminiAPIKeys[:100]
 	}
 
-	c.GeminiModel = envDefault("GEMINI_MODEL", "gemini-3.5-flash-lite")
+	c.GeminiModel = envDefault("GEMINI_MODEL", "gemini-flash-latest")
+	c.GeminiAgentModel = envDefault("GEMINI_AGENT_MODEL", c.GeminiModel)
+	c.GeminiReviewModel = envDefault("GEMINI_REVIEW_MODEL", c.GeminiModel)
+	c.IssueCodeDiscovery, err = strconv.ParseBool(envDefault("ISSUE_CODE_DISCOVERY", "false"))
+	if err != nil {
+		return nil, fmt.Errorf("ISSUE_CODE_DISCOVERY: %w", err)
+	}
+	c.IssueMetadata, err = parseIssueMetadata(os.Getenv("ISSUE_METADATA"))
+	if err != nil {
+		return nil, fmt.Errorf("ISSUE_METADATA: %w", err)
+	}
+	c.BotLogin = envDefault("BOT_LOGIN", "github-actions[bot]")
+	c.AgentMode = strings.TrimSpace(envDefault("AGENT_MODE", "comment"))
+	switch c.AgentMode {
+	case "comment", "propose":
+	default:
+		return nil, errors.New("AGENT_MODE must be comment or propose")
+	}
 
 	c.GeminiMaxRetries, err = strconv.Atoi(envDefault("GEMINI_MAX_RETRIES", "3"))
 	if err != nil {
@@ -684,7 +700,7 @@ func Load() (*Config, error) {
 		c.AgentSpamThreshold = 1
 	}
 
-	c.AgentStatePath = envDefault("AGENT_STATE_PATH", ".github/ai-triage/agent-state.json")
+	c.AgentStatePath = strings.TrimSpace(os.Getenv("AGENT_STATE_PATH"))
 
 	// Commit review: OFF unless explicitly enabled — see the doc comment
 	// on Config.CommitReviewEnabled. Other COMMIT_REVIEW_* values are
@@ -781,6 +797,13 @@ func Load() (*Config, error) {
 	c.EventPath = os.Getenv("GITHUB_EVENT_PATH")
 	if c.EventName == "" || c.EventPath == "" {
 		return nil, errors.New("GITHUB_EVENT_NAME/GITHUB_EVENT_PATH are not set — the bot is only meant to run inside GitHub Actions")
+	}
+
+	switch c.EventName {
+	case "issues", "pull_request", "pull_request_target":
+		if len(c.GeminiAPIKeys) == 0 {
+			return nil, errors.New("GEMINI_API_KEYS is required for issue and pull request triage")
+		}
 	}
 
 	// Optional override for non-standard runners.

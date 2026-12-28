@@ -16,8 +16,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -54,7 +52,7 @@ const maxRepliesPerComment = 10
 // the issues/PRs moderation path (see moderation.go) — nil unless
 // cfg.ModerationToken is set, in which case discussion moderation degrades
 // the same way: redact+close+lock instead of a real delete, no block.
-func HandleDiscussionComment(ctx context.Context, cfg *config.Config, gh, modGH *ghclient.Client, aiClient *ai.Client, event *githubevent.Event) error {
+func HandleDiscussionComment(ctx context.Context, cfg *config.Config, gh, modGH *ghclient.Client, aiClient, agentAI *ai.Client, event *githubevent.Event) error {
 	// 0. Off unless explicitly enabled — the cheapest possible check, no
 	// API calls, before anything else runs at all.
 	if !cfg.DiscussionsEnabled {
@@ -96,7 +94,7 @@ func HandleDiscussionComment(ctx context.Context, cfg *config.Config, gh, modGH 
 	// rather than duplicating it).
 	if cfg.AgentEnabled {
 		if commandText, triggered := matchesAgentTrigger(commentBody, cfg.AgentTrigger); triggered {
-			return handleDiscussionAgentTrigger(ctx, cfg, gh, aiClient, owner, repo, discussionNumber, triggerCommentID, commandText, event.Comment.User.Login)
+			return handleDiscussionAgentTrigger(ctx, cfg, gh, agentAI, owner, repo, discussionNumber, triggerCommentID, commandText, event.Comment.User.Login)
 		}
 	}
 
@@ -140,13 +138,15 @@ func HandleDiscussionComment(ctx context.Context, cfg *config.Config, gh, modGH 
 	// the DiscussionMaxComments/maxRepliesPerComment window), degrade to
 	// anchoring directly on the trigger comment's own ID and skip the
 	// idempotency check — logged, not silently guessed at.
+	if discussionHasMarker(discussion, cfg.BotLogin, discussionMarker(triggerCommentID)) {
+		return nil
+	}
 	anchorID, found := findCommentAnchor(discussion, triggerCommentID)
 	if !found {
-		log.Printf("discussion #%d: trigger comment %s not found in the fetched comment tree (outside the fetch window?) — anchoring directly on it and skipping the idempotency check", discussionNumber, triggerCommentID)
-		anchorID = triggerCommentID
-	} else if discussionAlreadyAnswered(discussion, triggerCommentID) {
-		log.Printf("discussion #%d: trigger comment %s was already answered — exiting", discussionNumber, triggerCommentID)
-		return nil
+		anchorID, err = gh.GetDiscussionCommentAnchor(ctx, discussion.ID, triggerCommentID)
+		if err != nil {
+			return fmt.Errorf("resolving reply anchor on discussion #%d: %w", discussionNumber, err)
+		}
 	}
 
 	// 6. Rate limit — protects against a compromised/careless
@@ -234,7 +234,7 @@ func HandleDiscussionComment(ctx context.Context, cfg *config.Config, gh, modGH 
 	// promptbuilder's discussionResponseFormatBlock and model.DiscussionVerdict's
 	// doc comment for why comments are excluded from this check).
 	if verdict.Moderation != nil && verdict.Moderation.Violation {
-		return handleDiscussionModerationViolation(ctx, cfg, gh, modGH, owner, repo, discussionNumber, discussion.Author.Login, discussion.Title, discussion.ID, verdict.Moderation)
+		return handleDiscussionModerationViolation(ctx, cfg, gh, modGH, owner, repo, discussionNumber, discussion.Author.Login, discussion.ID, verdict.Moderation)
 	}
 
 	// 11. Post the answer, threaded under the trigger comment's top-level anchor.
@@ -287,25 +287,12 @@ func findCommentAnchor(d *ghclient.Discussion, nodeID string) (anchorID string, 
 	return "", false
 }
 
-// discussionAlreadyAnswered reports whether any comment/reply in d's
-// fetched tree already carries the Q&A idempotency marker for
-// triggerCommentID — a thin wrapper over discussionHasMarker (see
-// handleDiscussionAgentTrigger for the agent-commands analog, which checks
-// for agentMarker(triggerCommentID) instead).
-func discussionAlreadyAnswered(d *ghclient.Discussion, triggerCommentID string) bool {
-	return discussionHasMarker(d, discussionMarker(triggerCommentID))
-}
-
-// discussionHasMarker reports whether any comment/reply in d's fetched
-// tree contains target verbatim — the shared tree-walk behind both
-// discussionAlreadyAnswered (Q&A) and handleDiscussionAgentTrigger's own
-// idempotency check (agent commands), which differ only in which marker
-// string they look for.
-func discussionHasMarker(d *ghclient.Discussion, target string) bool {
+// discussionHasMarker searches the fetched discussion tree for the bot's reply.
+func discussionHasMarker(d *ghclient.Discussion, botLogin, target string) bool {
 	var walk func([]ghclient.DiscussionCommentNode) bool
 	walk = func(nodes []ghclient.DiscussionCommentNode) bool {
 		for _, n := range nodes {
-			if strings.Contains(n.Body, target) {
+			if hasBotMarker(n.Author.Login, botLogin, n.Body, target) {
 				return true
 			}
 			if walk(n.Replies.Nodes) {
@@ -343,26 +330,30 @@ func handleDiscussionAgentTrigger(ctx context.Context, cfg *config.Config, gh *g
 		return fmt.Errorf("fetching discussion #%d: %w", discussionNumber, err)
 	}
 
-	anchorID, found := findCommentAnchor(discussion, triggerCommentID)
-	if !found {
-		log.Printf("discussion #%d: agent trigger comment %s not found in the fetched comment tree (outside the fetch window?) — anchoring directly on it and skipping the idempotency check", discussionNumber, triggerCommentID)
-		anchorID = triggerCommentID
-	} else if discussionHasMarker(discussion, agentMarker(triggerCommentID)) {
-		log.Printf("discussion #%d: agent trigger comment %s was already answered — exiting", discussionNumber, triggerCommentID)
+	if discussionHasMarker(discussion, cfg.BotLogin, agentMarker(triggerCommentID)) {
 		return nil
 	}
+	anchorID, found := findCommentAnchor(discussion, triggerCommentID)
+	if !found {
+		anchorID, err = gh.GetDiscussionCommentAnchor(ctx, discussion.ID, triggerCommentID)
+		if err != nil {
+			return fmt.Errorf("resolving reply anchor on discussion #%d: %w", discussionNumber, err)
+		}
+	}
 
-	rateCount, err := discussionstate.RecordTrigger(ctx, gh, owner, repo, cfg.AgentStatePath, triggerAuthor, cfg.AgentSpamWindow, time.Now())
-	if err != nil {
-		log.Printf("discussion #%d: agent trigger rate could not be persisted, failing open (allowing this trigger through): %v", discussionNumber, err)
-	} else if rateCount > cfg.AgentSpamThreshold {
-		log.Printf("discussion #%d: @%s has triggered the agent %d times in the last %s (threshold %d) — rate-limited, skipping AI", discussionNumber, triggerAuthor, rateCount, cfg.AgentSpamWindow, cfg.AgentSpamThreshold)
-		reply := formatAgentReply(
-			fmt.Sprintf("@%s has triggered this agent more than %d times in the last %s — rate-limited to protect the run's AI/API budget.", triggerAuthor, cfg.AgentSpamThreshold, humanizeDuration(cfg.AgentSpamWindow)),
-			triggerCommentID,
-		)
-		_, err := gh.CreateDiscussionComment(ctx, discussion.ID, reply, anchorID)
-		return err
+	if action, _ := agentCommand(commandText); cfg.AgentMode == "propose" && action != "comment" && cfg.AgentStatePath != "" {
+		rateCount, err := discussionstate.RecordTrigger(ctx, gh, owner, repo, cfg.AgentStatePath, triggerAuthor, cfg.AgentSpamWindow, time.Now())
+		if err != nil {
+			log.Printf("discussion #%d: agent trigger rate could not be persisted, failing open (allowing this trigger through): %v", discussionNumber, err)
+		} else if rateCount > cfg.AgentSpamThreshold {
+			log.Printf("discussion #%d: @%s has triggered the agent %d times in the last %s (threshold %d) — rate-limited, skipping AI", discussionNumber, triggerAuthor, rateCount, cfg.AgentSpamWindow, cfg.AgentSpamThreshold)
+			reply := formatAgentReply(
+				fmt.Sprintf("@%s has triggered this agent more than %d times in the last %s — rate-limited to protect the run's AI/API budget.", triggerAuthor, cfg.AgentSpamThreshold, humanizeDuration(cfg.AgentSpamWindow)),
+				triggerCommentID,
+			)
+			_, err := gh.CreateDiscussionComment(ctx, discussion.ID, reply, anchorID)
+			return err
+		}
 	}
 
 	reply, err := RunAgentTrigger(ctx, cfg, gh, aiClient, owner, repo, AgentTrigger{
@@ -430,11 +421,11 @@ type discussionPrompts struct {
 }
 
 func loadDiscussionPrompts(cfg *config.Config) (*discussionPrompts, error) {
-	repoContext, err := os.ReadFile(filepath.Join(cfg.Workspace, cfg.RepoContextPath))
+	repoContext, err := readWorkspaceFile(cfg, cfg.RepoContextPath)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w (this is system prompt #1 — the repo description, shared with the issues/PRs flow, required)", cfg.RepoContextPath, err)
 	}
-	instructions, err := os.ReadFile(filepath.Join(cfg.Workspace, cfg.DiscussionInstructionsPath))
+	instructions, err := readWorkspaceFile(cfg, cfg.DiscussionInstructionsPath)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w (this is system prompt #4 — discussions Q&A tone/rules, required whenever discussions-enabled is true)", cfg.DiscussionInstructionsPath, err)
 	}
@@ -477,7 +468,7 @@ func parseDiscussionVerdict(raw string) (*model.DiscussionVerdict, error) {
 
 	var v model.DiscussionVerdict
 	if err := json.Unmarshal([]byte(cleaned), &v); err != nil {
-		return nil, fmt.Errorf("failed to parse the model's JSON verdict: %w (raw response: %s)", err, truncateForLog(raw))
+		return nil, fmt.Errorf("failed to parse the model's JSON verdict: %w", err)
 	}
 	if strings.TrimSpace(v.Answer) == "" {
 		return nil, errors.New("model returned an empty answer")
@@ -518,16 +509,13 @@ func handleDiscussionModerationViolation(
 	gh, modGH *ghclient.Client,
 	owner, repo string,
 	number int,
-	author, title, discussionID string,
+	author, discussionID string,
 	flag *model.ModerationFlag,
 ) error {
-	kind := flag.Kind
-	if kind == "" {
-		kind = "policy violation"
-	}
-	log.Printf("discussion #%d: MODERATION violation flagged (kind=%s) — author=@%s reason=%q", number, kind, author, flag.Reason)
+	kind := moderationKind(flag.Kind)
+	log.Printf("discussion #%d: MODERATION violation flagged (kind=%s) — author=@%s", number, kind, author)
 
-	count, err := moderation.Record(ctx, gh, owner, repo, cfg.ModerationStatePath, author, kind, flag.Reason, number)
+	count, err := moderation.Record(ctx, gh, owner, repo, cfg.ModerationStatePath, author, kind, "discussion", number)
 	if err != nil {
 		log.Printf("discussion #%d: moderation offense count could not be persisted, treating this as a first offense: %v", number, err)
 		count = 1
@@ -570,21 +558,7 @@ func handleDiscussionModerationViolation(
 	}
 
 	if cfg.ModerationLogIssue > 0 {
-		action := "content redacted, closed, and locked"
-		if deleted {
-			action = "permanently deleted"
-		}
-		blockNote := ""
-		switch {
-		case blocked:
-			blockNote = fmt.Sprintf(" @%s was also **blocked** (offense #%d).", author, count)
-		case count >= 2:
-			blockNote = fmt.Sprintf(" This is offense #%d for @%s — a block was warranted but could not be confirmed automatically; check manually.", count, author)
-		}
-		note := fmt.Sprintf(
-			"🚨 **Moderation action** — Discussion #%d (%q) by @%s\n\nKind: %s\nReason: %s\nAction: %s.%s",
-			number, orNAModeration(title), author, kind, orNAModeration(flag.Reason), action, blockNote,
-		)
+		note := formatModerationLogEntry("Discussion", number, author, kind, count, deleted, blocked)
 		if err := gh.CreateComment(ctx, owner, repo, cfg.ModerationLogIssue, note); err != nil {
 			log.Printf("moderation log: failed to post the audit comment on #%d: %v", cfg.ModerationLogIssue, err)
 		}
@@ -606,7 +580,7 @@ func quarantineDiscussion(ctx context.Context, gh *ghclient.Client, discussionID
 		return fmt.Errorf("redacting discussion content: %w", err)
 	}
 	if err := gh.CloseDiscussion(ctx, discussionID); err != nil {
-		log.Printf("discussion: warning, failed to close after redaction: %v", err)
+		return fmt.Errorf("closing discussion: %w", err)
 	}
 	if err := gh.LockDiscussion(ctx, discussionID); err != nil {
 		log.Printf("discussion: warning, failed to lock the conversation: %v", err)

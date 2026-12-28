@@ -1,9 +1,12 @@
 package triage
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"time"
 
 	"aitriage/internal/ai"
@@ -40,11 +43,11 @@ func HandleIssue(ctx context.Context, cfg *config.Config, gh, modGH *ghclient.Cl
 	}
 	if spamRes.IsSpam {
 		log.Printf("author @%s: %d issues in %s (threshold %d) — treating as spam", author, spamRes.TotalCount, cfg.SpamWindow, cfg.SpamThreshold)
-		return closeAsSpam(ctx, gh, owner, repo, spamRes.IssueNumbers, author, cfg.SpamThreshold, cfg.SpamWindow)
+		return closeAsSpam(ctx, gh, cfg.BotLogin, owner, repo, spamRes.IssueNumbers, author, cfg.SpamThreshold, cfg.SpamWindow)
 	}
 
 	// 2. Idempotency — if the bot already commented, do nothing further.
-	done, err := alreadyProcessed(ctx, gh, owner, repo, number)
+	done, err := alreadyProcessed(ctx, gh, cfg.BotLogin, owner, repo, number)
 	if err != nil {
 		return fmt.Errorf("checking prior comments: %w", err)
 	}
@@ -81,7 +84,15 @@ func HandleIssue(ctx context.Context, cfg *config.Config, gh, modGH *ghclient.Cl
 	// Paths that were cited but couldn't be read are tracked separately
 	// (failedFiles) so the model is told about the failed citation instead
 	// of it being indistinguishable from "nothing was cited".
-	files, failedFiles := fetchFiles(ctx, gh, owner, repo, "", paths, cfg.MaxFiles, cfg.MaxFileBytes)
+	var files []promptbuilder.FileSnippet
+	var failedFiles []string
+	if cfg.IssueCodeDiscovery {
+		target := promptbuilder.AgentTargetInfo{Number: number, Title: issue.Title, Body: issue.Body, Author: author, State: issue.State}
+		request := AgentTrigger{CommandText: "Find source files that help verify the reported behavior."}
+		files, failedFiles = discoverCodeContext(ctx, gh, aiClient, p.systemPrompt(), owner, repo, "", request, target, paths, cfg.MaxFiles, cfg.MaxFileBytes, cfg.AgentMaxTreeEntries)
+	} else {
+		files, failedFiles = fetchFiles(ctx, gh, owner, repo, "", paths, cfg.MaxFiles, cfg.MaxFileBytes)
+	}
 	log.Printf("issue #%d: found %d paths in the text, read %d files, %d failed", number, len(paths), len(files), len(failedFiles))
 
 	// 6b. Cross-referenced issues/PRs (e.g. "duplicate of #42") — resolved
@@ -158,7 +169,7 @@ func HandleIssue(ctx context.Context, cfg *config.Config, gh, modGH *ghclient.Cl
 	// doxxing or severe targeted abuse in the content gets it removed
 	// (and the author blocked on a repeat offense) instead of labeled.
 	if verdict.Moderation != nil && verdict.Moderation.Violation {
-		return handleModerationViolation(ctx, cfg, gh, modGH, owner, repo, number, author, issue.Title, issue.NodeID, false, verdict.Moderation)
+		return handleModerationViolation(ctx, cfg, gh, modGH, owner, repo, number, author, issue.NodeID, false, verdict.Moderation)
 	}
 
 	// 9c. Duplicate — closes the issue instead of running the normal
@@ -184,6 +195,12 @@ func HandleIssue(ctx context.Context, cfg *config.Config, gh, modGH *ghclient.Cl
 		return fmt.Errorf("applying label %q to issue #%d: %w", finalLabel, number, err)
 	}
 
+	if rule, configured := cfg.IssueMetadata[finalLabel]; configured {
+		if err := applyIssueMetadata(ctx, gh, owner, repo, issue, rule); err != nil {
+			return fmt.Errorf("applying metadata to issue #%d: %w", number, err)
+		}
+	}
+
 	comment := formatComment(verdict.Comment, verdict.Verdict, attachmentScreeningNote(rejectedAtts))
 	if err := gh.CreateComment(ctx, owner, repo, number, comment); err != nil {
 		return fmt.Errorf("posting comment on issue #%d: %w", number, err)
@@ -193,10 +210,26 @@ func HandleIssue(ctx context.Context, cfg *config.Config, gh, modGH *ghclient.Cl
 	return nil
 }
 
+func applyIssueMetadata(ctx context.Context, gh *ghclient.Client, owner, repo string, issue *ghclient.Issue, rule config.IssueMetadataRule) error {
+	var typeErr, fieldsErr error
+	if rule.Type != "" && (issue.Type == nil || issue.Type.Name == "") {
+		typeErr = gh.SetIssueType(ctx, owner, repo, issue.Number, rule.Type)
+	}
+	if len(rule.Fields) > 0 {
+		fields := make([]ghclient.IssueFieldValue, 0, len(rule.Fields))
+		for id, value := range rule.Fields {
+			fields = append(fields, ghclient.IssueFieldValue{ID: id, Value: value})
+		}
+		slices.SortFunc(fields, func(a, b ghclient.IssueFieldValue) int { return cmp.Compare(a.ID, b.ID) })
+		fieldsErr = gh.AddMissingIssueFieldValues(ctx, owner, repo, issue.Number, fields)
+	}
+	return errors.Join(typeErr, fieldsErr)
+}
+
 // closeAsSpam labels, comments on, and closes all of the author's open
 // issues from the current burst. The AI is never called here — it's a
 // purely mechanical defense.
-func closeAsSpam(ctx context.Context, gh *ghclient.Client, owner, repo string, numbers []int, author string, threshold int, window time.Duration) error {
+func closeAsSpam(ctx context.Context, gh *ghclient.Client, botLogin, owner, repo string, numbers []int, author string, threshold int, window time.Duration) error {
 	if len(numbers) == 0 {
 		log.Printf("antispam triggered for @%s, but no open issues found in the window (maybe already closed) — nothing to do", author)
 		return nil
@@ -214,22 +247,29 @@ func closeAsSpam(ctx context.Context, gh *ghclient.Client, owner, repo string, n
 		"trash",
 	)
 
+	var failures []error
 	for _, n := range numbers {
-		done, err := alreadyProcessed(ctx, gh, owner, repo, n)
-		if err == nil && done {
-			continue // already handled this issue on a previous run
+		done, err := alreadyProcessed(ctx, gh, botLogin, owner, repo, n)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("checking spam issue #%d: %w", n, err))
+			continue
+		}
+		if done {
+			continue
 		}
 		if err := gh.AddLabels(ctx, owner, repo, n, []string{"spam"}); err != nil {
-			log.Printf("warning: failed to add the spam label to issue #%d: %v", n, err)
-		}
-		if err := gh.CreateComment(ctx, owner, repo, n, comment); err != nil {
-			log.Printf("warning: failed to comment on issue #%d: %v", n, err)
+			failures = append(failures, fmt.Errorf("labeling spam issue #%d: %w", n, err))
+			continue
 		}
 		if err := gh.CloseIssue(ctx, owner, repo, n, "not_planned"); err != nil {
-			log.Printf("warning: failed to close issue #%d: %v", n, err)
+			failures = append(failures, fmt.Errorf("closing spam issue #%d: %w", n, err))
+			continue
+		}
+		if err := gh.CreateComment(ctx, owner, repo, n, comment); err != nil {
+			failures = append(failures, fmt.Errorf("commenting on spam issue #%d: %w", n, err))
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 // closeAsTroll labels an issue "trash" without ever calling the AI, because
@@ -244,7 +284,7 @@ func closeAsTroll(ctx context.Context, gh *ghclient.Client, owner, repo string, 
 
 	comment := formatComment(
 		fmt.Sprintf(
-			"This issue references %d file paths, well above the %d-path limit for a single triage run. That pattern looks like an attempt to make the bot hammer the GitHub API rather than a genuine bug report, so it's closed as trash without AI analysis.\n\nIf this is a mistake: open a new issue pointing to a small, specific set of files.",
+			"This issue references %d file paths, well above the %d-path limit for a single triage run. That pattern looks like an attempt to make the bot hammer the GitHub API rather than a genuine bug report, so it's labeled as trash for manual review without AI analysis.\n\nIf this is a mistake: open a new issue pointing to a small, specific set of files.",
 			pathCount, limit,
 		),
 		"trash",
@@ -273,12 +313,12 @@ func closeIssueAsDuplicate(ctx context.Context, gh *ghclient.Client, p *prompts,
 		return fmt.Errorf("applying duplicate label to issue #%d: %w", number, err)
 	}
 
+	if err := gh.CloseIssue(ctx, owner, repo, number, "not_planned"); err != nil {
+		return fmt.Errorf("closing issue #%d as duplicate: %w", number, err)
+	}
 	comment := formatComment(duplicateComment(ofNumber, reason), "duplicate")
 	if err := gh.CreateComment(ctx, owner, repo, number, comment); err != nil {
 		return fmt.Errorf("posting duplicate comment on issue #%d: %w", number, err)
-	}
-	if err := gh.CloseIssue(ctx, owner, repo, number, "not_planned"); err != nil {
-		return fmt.Errorf("closing issue #%d as duplicate: %w", number, err)
 	}
 
 	log.Printf("issue #%d closed as duplicate of #%d", number, ofNumber)
